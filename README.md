@@ -118,7 +118,7 @@ Premove contains no networking code. It sends nothing anywhere, has no analytics
 
 - **macOS updates can break it.** Reading and switching desktops relies on private macOS interfaces, and adding a desktop relies on how Mission Control looks. [How it works](docs/how-it-works.md) has the details.
 - **Unexplained screen freezes.** On the Mac it was developed on, the screen froze and macOS ended the login five times within a month. Two of those came right after an automatic save had started a helper program (`osascript`). That is a likely trigger, not a proven one, and the other freezes came at other times. The automatic save no longer starts that program, but the change is too recent to say whether it helped. Reopening a Finder window during a restore still starts it. If your screen freezes, turn off Save Layout Before Restart, and please open an issue.
-- **An app that does not answer slows everything down.** Premove waits about six seconds for it, and if it has to visit every desktop, it waits again on each one. With seven desktops, one undo was still running after 45 seconds this way. Esc stops it.
+- **An app that does not answer slows everything down.** Premove waits about six seconds for it the first time, and for the next minute half a second each time it reads a desktop. Esc stops it.
 - **Windows are matched by a guess.** macOS gives windows new identifiers after a restart, so Premove goes by app, title, file, desktop and position. Windows with the same title can be swapped.
 - **It restores windows, not their contents.** Browser tabs, terminal sessions and unsaved documents are up to each app.
 - **A layout belongs to its displays.** It restores only when exactly the same displays are connected. Save one layout for each setup.
