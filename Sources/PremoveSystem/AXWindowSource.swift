@@ -75,6 +75,8 @@ public final class AXWindowSource: WindowSource, @unchecked Sendable {
     private let spaces: SpacesProvider
     /// CGWindowID -> AX handle, rebuilt on every scan.
     private var handles: [UInt32: AXUIElement] = [:]
+    /// Kept between scans: a walk scans once per desktop.
+    private var silentApps = SilentApps()
 
     public init(topology: DisplayTopologyProvider, spaces: SpacesProvider) {
         self.topology = topology
@@ -284,6 +286,19 @@ public final class AXWindowSource: WindowSource, @unchecked Sendable {
         return windows.filter(isRecordableWindow)
     }
 
+    /// The same read, waiting at most `patience` seconds and telling an app
+    /// that did not answer from one that has no windows.
+    static func standardWindows(of appElement: AXUIElement, patience: Float) -> WindowListAnswer<AXUIElement> {
+        // An unresponsive app must not stall the whole snapshot.
+        AXUIElementSetMessagingTimeout(appElement, patience)
+        let start = Date()
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
+        if SilentApps.isSilence(error, took: Date().timeIntervalSince(start), patience: patience) { return .silent }
+        guard error == .success, let windows = value as? [AXUIElement] else { return .windows([]) }
+        return .windows(windows.filter(isRecordableWindow))
+    }
+
     /// True while an app's read is not yet trustworthy.
     ///
     /// An EMPTY result is never trusted on a single read, whatever `expected`
@@ -350,43 +365,24 @@ public final class AXWindowSource: WindowSource, @unchecked Sendable {
             // rows are actually built; computing them here left `appName` unused
             // once the retry loop moved out of this loop.
             let appElement = AXUIElementCreateApplication(app.processIdentifier)
-            // An unresponsive app must not stall the whole snapshot.
-            AXUIElementSetMessagingTimeout(appElement, 2.0)
-
             let expected = cgCounts[app.processIdentifier] ?? 0
             pending.append(Read(app: app, element: appElement, expected: expected, windows: []))
         }
 
         // Pass 1 reads every app; later rounds re-read only what came up
         // short, so the total cost is bounded by rounds, not by app count.
-        for round in 0..<Self.maxReadRounds {
-            // Every app that still needs a read is asked at the same time. One
-            // after another, apps that each hit the 2s timeout right after a
-            // desktop switch made one desktop's scan take 13–50s.
-            let toRead = pending.indices.filter {
-                Self.needsAnotherRead(count: pending[$0].windows.count, expected: pending[$0].expected)
+        let lists = WindowListRounds.read(
+            pending.map { .init(pid: $0.app.processIdentifier, expected: $0.expected) }, silent: &silentApps
+        ) { index, patience, round in
+            let readStart = Date()
+            let answer = Self.standardWindows(of: pending[index].element, patience: patience)
+            let took = Date().timeIntervalSince(readStart)
+            if took > 0.3 {
+                PhaseTrace.line("    slow window list: \(pending[index].app.localizedName ?? "?") \(String(format: "%.2f", took))s (round \(round + 1))")
             }
-            let reads = ParallelMap.map(toRead) { index -> [AXUIElement] in
-                let readStart = Date()
-                let again = Self.standardWindowsOnce(of: pending[index].element)
-                let took = Date().timeIntervalSince(readStart)
-                if took > 0.3 {
-                    PhaseTrace.line("    slow window list: \(pending[index].app.localizedName ?? "?") \(String(format: "%.2f", took))s (round \(round + 1))")
-                }
-                return again
-            }
-            var anyPending = false
-            for (index, again) in zip(toRead, reads) {
-                // Keep the best read seen: a later attempt can come back
-                // emptier than an earlier one.
-                if again.count > pending[index].windows.count { pending[index].windows = again }
-                if Self.needsAnotherRead(count: pending[index].windows.count, expected: pending[index].expected) {
-                    anyPending = true
-                }
-            }
-            guard anyPending, round < Self.maxReadRounds - 1 else { break }
-            usleep(150_000)
+            return answer
         }
+        for (index, windows) in lists.enumerated() { pending[index].windows = windows }
 
         // Numbered per app over the windows actually CAPTURED. Numbering by the
         // raw AX position let skipped non-windows (cmux's hosting views, which
